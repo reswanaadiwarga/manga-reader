@@ -21,8 +21,10 @@ import com.manhas.reader.data.RotationSettings
 import com.manhas.reader.data.RotationStore
 import com.manhas.reader.util.PageRotation
 import java.io.File
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +45,35 @@ data class ReaderUiState(
   val documentToken: Int = 0,
 )
 
+/**
+ * Stable identity of one high-resolution band bitmap.
+ *
+ * Equal keys mean the same document, page, render width, rotation and band
+ * slice, so a cached bitmap can be reused. [rotation] is normalized so 0 and
+ * 360 degrees share an entry, and the fractions use [Float.toString] so a
+ * value that survives recomposition maps back to the same key.
+ */
+internal fun tileCacheKey(
+  documentKey: String,
+  pageIndex: Int,
+  widthPx: Int,
+  rotation: Int,
+  topFraction: Float,
+  heightFraction: Float,
+): String = buildString {
+  append(documentKey)
+  append('|')
+  append(pageIndex)
+  append('|')
+  append(widthPx)
+  append('|')
+  append(PageRotation.normalize(rotation))
+  append('|')
+  append(topFraction)
+  append('|')
+  append(heightFraction)
+}
+
 class ReaderViewModel(private val app: Application) : ViewModel() {
   private val repository = LibraryRepository(app.contentResolver)
   private val renderBudget = ReaderRenderBudget.create(app)
@@ -57,7 +88,8 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
     maxPagePixels = renderBudget.pagePixels.toLong(),
     maxPageDimension = ReaderRenderLimits.MAX_PAGE_DIMENSION,
   )
-  private var activeSession: DocumentSession? = null
+  // Read from IO while a band prefetch is running; the writes happen on main.
+  @Volatile private var activeSession: DocumentSession? = null
   private val progressStore = ProgressStore.get(app)
   private val readingStateStore = ReadingStateStore(app)
   private val lastReadStore = LastReadStore(app)
@@ -68,7 +100,7 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
   private var treeUri: Uri? = null
   private var folderDocumentId: String = ""
   private var currentDocumentId: String = ""
-  private var currentDocumentKey: String = ""
+  @Volatile private var currentDocumentKey: String = ""
   private var siblings: List<LibraryEntry> = emptyList()
   private var openJob: Job? = null
   private var started = false
@@ -79,6 +111,27 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
   private val cache = object : LruCache<String, Bitmap>(cacheSizeBytes()) {
     override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
   }
+
+  /**
+   * One-slot cache for the band prefetched below the viewport. The visible
+   * band is held by the reader UI, so replacing this entry never pulls pixels
+   * out from under a displayed tile.
+   */
+  private val tileCache = object : LruCache<String, Bitmap>(renderBudget.tileBytes) {
+    override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+  }
+
+  /** Band renders in progress, keyed like [tileCache], so callers share one. */
+  private val inFlightBands = HashMap<String, Deferred<Bitmap?>>()
+  private val bandLock = Any()
+
+  /**
+   * Incremented on every [clearTileCache]; renders started under an older
+   * generation must not write their result into the fresh cache.
+   */
+  private var bandGeneration = 0
+
+  private var prefetchJob: Job? = null
 
   fun start(
     documentUri: String,
@@ -179,6 +232,7 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
   private fun publishRotation() {
     val state = _uiState.value
     if (state.pageRatios.isEmpty()) return
+    clearTileCache()
     val rotations = state.pageRatios.indices.map { index ->
       PageRotation.applied(pageOverrides[index], documentRotation)
     }
@@ -206,9 +260,15 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
 
   /**
    * Renders the vertical band of [pageIndex] that starts at [topFraction] and
-   * spans [heightFraction] of the page at [widthPx]. Tiles are not cached: they
-   * are short-lived and scoped to the current viewport, so the session renders
-   * them on demand. Returns null when the backend cannot tile.
+   * spans [heightFraction] of the page at [widthPx].
+   *
+   * Results live in a one-slot tile cache, and concurrent requests for the
+   * same band share one in-flight render. The visible tile and a prefetched
+   * tile therefore never encode the same band twice. Returns null when the
+   * backend cannot tile.
+   *
+   * A cached bitmap is never recycled when evicted: the reader UI may still be
+   * drawing it.
    */
   suspend fun renderBand(
     pageIndex: Int,
@@ -216,8 +276,148 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
     rotation: Int,
     topFraction: Float,
     heightFraction: Float,
-  ): Bitmap? =
-    activeSession?.renderBand(pageIndex, widthPx, rotation, topFraction, heightFraction)
+  ): Bitmap? {
+    val normalizedRotation = PageRotation.normalize(rotation)
+    val key = tileCacheKey(
+      documentKey = currentDocumentKey,
+      pageIndex = pageIndex,
+      widthPx = widthPx,
+      rotation = normalizedRotation,
+      topFraction = topFraction,
+      heightFraction = heightFraction,
+    )
+    tileCache.get(key)?.let { return it }
+    val deferred = synchronized(bandLock) {
+      // Re-check under the lock: a render that finished between the fast-path
+      // lookup and here has already cached its tile and left the in-flight
+      // map, and must not be started again.
+      val inFlight = inFlightBands[key]
+      if (inFlight != null) {
+        inFlight
+      } else {
+        val cached = tileCache.get(key)
+        if (cached != null) return cached
+        startBandRender(
+          key = key,
+          pageIndex = pageIndex,
+          widthPx = widthPx,
+          rotation = normalizedRotation,
+          topFraction = topFraction,
+          heightFraction = heightFraction,
+        )
+      }
+    }
+    return deferred.await()
+  }
+
+  /**
+   * Renders the band one viewport below the visible one in the background.
+   *
+   * The caller guarantees the band belongs to the current page. Cached and
+   * in-flight bands are ignored, and the previous prefetch is cancelled, so
+   * rapid scrolling keeps at most one prefetch job alive. The render itself
+   * runs in [viewModelScope] rather than the caller's scope, so it outlives
+   * the page composable and can still populate the cache; the job only writes
+   * the tile cache and never touches UI state.
+   */
+  fun prefetchBand(
+    pageIndex: Int,
+    widthPx: Int,
+    rotation: Int,
+    topFraction: Float,
+    heightFraction: Float,
+  ) {
+    if (activeSession == null) return
+    val normalizedRotation = PageRotation.normalize(rotation)
+    val key = tileCacheKey(
+      documentKey = currentDocumentKey,
+      pageIndex = pageIndex,
+      widthPx = widthPx,
+      rotation = normalizedRotation,
+      topFraction = topFraction,
+      heightFraction = heightFraction,
+    )
+    if (tileCache.get(key) != null) return
+    synchronized(bandLock) {
+      if (inFlightBands.containsKey(key)) return
+    }
+    prefetchJob?.cancel()
+    prefetchJob = viewModelScope.launch(Dispatchers.IO) {
+      renderBand(pageIndex, widthPx, normalizedRotation, topFraction, heightFraction)
+    }
+  }
+
+  /**
+   * Starts the shared background render for [key] and records it as in flight.
+   *
+   * Captures the session, document key and cache generation at launch so a
+   * document change or cache clear during the render cannot store a stale
+   * tile. Callers must hold [bandLock] so two coroutines cannot start
+   * duplicate renders.
+   */
+  private fun startBandRender(
+    key: String,
+    pageIndex: Int,
+    widthPx: Int,
+    rotation: Int,
+    topFraction: Float,
+    heightFraction: Float,
+  ): Deferred<Bitmap?> {
+    val session = activeSession
+    val documentKey = currentDocumentKey
+    val generation = bandGeneration
+    val deferred = viewModelScope.async(Dispatchers.IO) {
+      val bitmap = session?.renderBand(pageIndex, widthPx, rotation, topFraction, heightFraction)
+      if (bitmap != null && currentDocumentKey == documentKey) {
+        storeTile(key, bitmap, generation)
+      }
+      bitmap
+    }
+    inFlightBands[key] = deferred
+    deferred.invokeOnCompletion { forgetBandRender(key, deferred) }
+    return deferred
+  }
+
+  /**
+   * Stores [bitmap] as the single prefetched tile if [generation] is still the
+   * live cache generation.
+   *
+   * Evicting the previous entry keeps the cache at one band, so prefetching
+   * can never grow with scroll history. Eviction only drops the cache
+   * reference; bitmaps are not recycled because the UI may still draw one.
+   */
+  private fun storeTile(key: String, bitmap: Bitmap, generation: Int) {
+    synchronized(bandLock) {
+      if (generation != bandGeneration) return
+      tileCache.evictAll()
+      tileCache.put(key, bitmap)
+    }
+  }
+
+  private fun forgetBandRender(key: String, deferred: Deferred<Bitmap?>) {
+    synchronized(bandLock) {
+      // Only drop our own entry: a document change clears the map and a later
+      // render may have installed a new deferred under the same key.
+      if (inFlightBands[key] === deferred) inFlightBands.remove(key)
+    }
+  }
+
+  /**
+   * Drops the prefetched tile and forgets any in-flight band renders.
+   *
+   * Bitmaps are not recycled: the reader may still draw a tile it obtained
+   * from [renderBand]. In-flight renders are forgotten rather than cancelled;
+   * the generation bump in [storeTile] stops them from repopulating the cache.
+   */
+  private fun clearTileCache() {
+    prefetchJob?.cancel()
+    prefetchJob = null
+    synchronized(bandLock) {
+      bandGeneration++
+      tileCache.evictAll()
+      inFlightBands.clear()
+    }
+  }
 
   private fun open(documentUri: String, documentId: String, title: String, resume: Boolean) {
     val tree = treeUri ?: return
@@ -227,6 +427,7 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
     openJob?.cancel()
     currentDocumentId = documentId
     currentDocumentKey = documentUri
+    clearTileCache()
     openJob = viewModelScope.launch {
       _uiState.value = ReaderUiState(
         title = title,
@@ -300,6 +501,7 @@ class ReaderViewModel(private val app: Application) : ViewModel() {
   override fun onCleared() {
     saveProgressNow()
     openJob?.cancel()
+    clearTileCache()
     cache.evictAll()
     runBlocking(Dispatchers.IO) {
       pdfSession.close()

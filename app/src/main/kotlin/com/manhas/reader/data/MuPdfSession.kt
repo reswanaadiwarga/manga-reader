@@ -39,13 +39,7 @@ class MuPdfSession(
 
   override suspend fun open(uri: Uri, size: Long, mimeType: String?): List<Float> = mutex.withLock {
     closeLocked()
-    val opened = withContext(Dispatchers.IO) {
-      Document.openDocument(ContentInputStream(resolver, uri, size), mimeType)
-    }
-    if (opened.needsPassword()) {
-      opened.destroy()
-      throw IllegalStateException("Password protected PDFs are not supported yet")
-    }
+    val opened = openDocument(uri, size, mimeType)
     document = opened
     documentKey = uri.toString()
     val count = opened.countPages()
@@ -64,6 +58,45 @@ class MuPdfSession(
       }
     }
     ratios
+  }
+
+  /**
+   * Opens the document and reads only page 0's bounds. The reader never needs
+   * the other pages to draw a cover, so a thumbnail avoids loading them all.
+   */
+  override suspend fun openForPreview(
+    uri: Uri,
+    size: Long,
+    mimeType: String?,
+  ): Float? = mutex.withLock {
+    closeLocked()
+    val opened = openDocument(uri, size, mimeType)
+    document = opened
+    documentKey = uri.toString()
+    withContext(Dispatchers.IO) {
+      if (opened.countPages() <= 0) return@withContext null
+      val page = opened.loadPage(0) ?: return@withContext null
+      try {
+        val bounds = page.getBounds()
+        val width = bounds.x1 - bounds.x0
+        val height = bounds.y1 - bounds.y0
+        if (width > 0f && height > 0f) height / width else 1.4f
+      } finally {
+        page.destroy()
+      }
+    }
+  }
+
+  /** Opens [uri] and rejects password-protected documents. */
+  private suspend fun openDocument(uri: Uri, size: Long, mimeType: String?): Document {
+    val opened = withContext(Dispatchers.IO) {
+      Document.openDocument(ContentInputStream(resolver, uri, size), mimeType)
+    }
+    if (opened.needsPassword()) {
+      opened.destroy()
+      throw IllegalStateException("Password protected PDFs are not supported yet")
+    }
+    return opened
   }
 
   /**

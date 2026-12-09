@@ -135,6 +135,38 @@ fun tileBand(
   return if (height > 0) TileBand(top, height) else null
 }
 
+/**
+ * Plans the band the viewport will need after scrolling down by one screen.
+ *
+ * [visibleTopPx] and [visibleHeightPx] describe the current viewport, so the
+ * candidate viewport starts at their sum and the result is exactly the band
+ * [tileBand] would plan once the reader scrolls there. Only the current page is
+ * considered; callers must not use this to prefetch across a page boundary.
+ *
+ * Returns null when the next viewport starts at or below [pageHeightPx] (the
+ * page has no further scrollable screen), or when [tileBand] declines the
+ * candidate viewport.
+ */
+fun nextViewportTileBand(
+  visibleTopPx: Int,
+  visibleHeightPx: Int,
+  pageHeightPx: Int,
+  pageWidthPx: Int,
+  renderWidthPx: Int,
+  budget: ReaderRenderBudget,
+): TileBand? {
+  val nextTopPx = visibleTopPx.toLong() + visibleHeightPx.toLong()
+  if (nextTopPx >= pageHeightPx.toLong()) return null
+  return tileBand(
+    visibleTopPx = nextTopPx.toInt(),
+    visibleHeightPx = visibleHeightPx,
+    pageHeightPx = pageHeightPx,
+    pageWidthPx = pageWidthPx,
+    renderWidthPx = renderWidthPx,
+    budget = budget,
+  )
+}
+
 /** Rounds [value] up to the next multiple of [step]. */
 private fun roundUpToStep(value: Long, step: Int): Long {
   val size = step.toLong()

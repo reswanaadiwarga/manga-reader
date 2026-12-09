@@ -6,11 +6,20 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.manhas.reader.util.NaturalOrder
 
+/**
+ * One child of a library folder.
+ *
+ * [size] and [lastModified] identify the document's content version; a
+ * thumbnail cache key uses them so an edited chapter is not shown with an old
+ * preview. Providers may not report them, hence the negative/zero defaults.
+ */
 data class LibraryEntry(
   val uri: Uri,
   val documentId: String,
   val name: String,
   val isDirectory: Boolean,
+  val size: Long = -1L,
+  val lastModified: Long = 0L,
 )
 
 class LibraryRepository(private val resolver: ContentResolver) {
@@ -32,6 +41,8 @@ class LibraryRepository(private val resolver: ContentResolver) {
       val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
       val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
       val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+      val sizeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+      val modifiedColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
       while (cursor.moveToNext()) {
         val id = cursor.getString(idColumn) ?: continue
         val name = cursor.getString(nameColumn) ?: continue
@@ -43,6 +54,8 @@ class LibraryRepository(private val resolver: ContentResolver) {
           documentId = id,
           name = name,
           isDirectory = isDirectory,
+          size = cursor.optionalLong(sizeColumn, -1L),
+          lastModified = cursor.optionalLong(modifiedColumn, 0L),
         )
       }
     }
@@ -100,6 +113,8 @@ class LibraryRepository(private val resolver: ContentResolver) {
       DocumentsContract.Document.COLUMN_DOCUMENT_ID,
       DocumentsContract.Document.COLUMN_DISPLAY_NAME,
       DocumentsContract.Document.COLUMN_MIME_TYPE,
+      DocumentsContract.Document.COLUMN_SIZE,
+      DocumentsContract.Document.COLUMN_LAST_MODIFIED,
     )
 
     val ENTRY_ORDER: Comparator<LibraryEntry> =
@@ -107,3 +122,7 @@ class LibraryRepository(private val resolver: ContentResolver) {
         .thenComparator { a, b -> NaturalOrder.compare(a.name, b.name) }
   }
 }
+
+/** Reads an optional numeric column; providers may omit it or return null. */
+private fun android.database.Cursor.optionalLong(column: Int, fallback: Long): Long =
+  if (column >= 0 && !isNull(column)) getLong(column) else fallback

@@ -3,7 +3,7 @@
 A simple Android manga and manhwa reader for PDF, CBZ and ZIP files, built on
 top of the official [MuPDF](https://mupdf.com/) rendering library (not a fork).
 
-Version: 1.7.2
+Version: 1.7.3
 
 ## Download
 
@@ -31,6 +31,9 @@ Each release includes the APK and the corresponding source archives
 - Adaptive tiled rendering for exceptionally tall PDF and CBZ/ZIP pages: the
   visible region is rendered at full width while memory stays bounded by the
   device budget
+- Prefetches the next screen's sharp band on tall pages so scrolling stays sharp
+- Library Grid/List toggle: grid shows first-page covers (cached on-device),
+  top-cropped for tall manhwa pages; list stays text-only
 - Immersive top bar: hidden while reading; a single tap shows/hides the chapter
   name and page counter
 - Manual page rotation for sideways pages: current page, all pages, or reset

@@ -3,6 +3,7 @@ package com.manhas.reader.ui.library
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,6 +16,7 @@ import com.manhas.reader.data.ProgressStore
 import com.manhas.reader.data.ReadingState
 import com.manhas.reader.data.ReadingStateStore
 import com.manhas.reader.data.SearchDocument
+import com.manhas.reader.data.ThumbnailStore
 import com.manhas.reader.util.ProgressKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -25,11 +27,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 data class FolderCrumb(val documentId: String, val name: String)
 
 data class ScrollPosition(val index: Int, val offset: Int)
+
+/** How the current folder is laid out: dense text rows or cover tiles. */
+enum class LibraryViewMode { LIST, GRID }
 
 /**
  * One library-wide search hit: the document entry to open, the folder that owns
@@ -63,6 +69,14 @@ data class LibraryUiState(
   val searchError: String? = null,
   /** Last-read document hash per search result parent folder ID. */
   val searchLastReadHashes: Map<String, String> = emptyMap(),
+  /** List rows or cover tiles for the current folder. */
+  val viewMode: LibraryViewMode = LibraryViewMode.LIST,
+  /**
+   * Rendered chapter previews keyed by document hash. Only the most recently
+   * shown entries are kept; older bitmaps are dropped and re-decoded from the
+   * disk cache on demand.
+   */
+  val thumbnails: Map<String, Bitmap> = emptyMap(),
 )
 
 class LibraryViewModel(private val app: Application) : ViewModel() {
@@ -71,15 +85,90 @@ class LibraryViewModel(private val app: Application) : ViewModel() {
   private val lastReadStore = LastReadStore(app)
   private val progressStore = ProgressStore.get(app)
   private val readingStateStore = ReadingStateStore(app)
-  private val _uiState = MutableStateFlow(LibraryUiState())
+  private val _uiState = MutableStateFlow(LibraryUiState(viewMode = storedViewMode()))
   val uiState: StateFlow<LibraryUiState> = _uiState.asStateFlow()
   private val scrollPositions = mutableMapOf<String, ScrollPosition>()
   private var searchIndex: List<SearchDocument>? = null
   private var indexJob: Job? = null
   private var filterJob: Job? = null
+  private val thumbnailStore = ThumbnailStore(app)
+  private val thumbnailJobs = HashMap<String, Job>()
+  private val failedThumbnails = HashSet<String>()
 
   init {
     restoreRoot()
+  }
+
+  private fun storedViewMode(): LibraryViewMode {
+    val stored = prefs.getString(KEY_VIEW_MODE, null) ?: return LibraryViewMode.LIST
+    return runCatching { LibraryViewMode.valueOf(stored) }.getOrDefault(LibraryViewMode.LIST)
+  }
+
+  /** Switches between list rows and cover tiles; the choice persists. */
+  fun setViewMode(mode: LibraryViewMode) {
+    if (_uiState.value.viewMode == mode) return
+    prefs.edit().putString(KEY_VIEW_MODE, mode.name).apply()
+    _uiState.update { it.copy(viewMode = mode) }
+  }
+
+  /**
+   * Asks for the first-page preview of [entry] when the tile is visible.
+   *
+   * Requests are deduplicated (already loaded, in flight, or failed) and the
+   * store serializes the actual renders. The result is published on the IO
+   * thread through the thread-safe state update; the UI only observes it.
+   */
+  fun requestThumbnail(entry: LibraryEntry) {
+    if (entry.isDirectory) return
+    if (_uiState.value.viewMode != LibraryViewMode.GRID) return
+    val key = ProgressKey.of(entry.uri.toString())
+    val state = _uiState.value
+    if (state.thumbnails.containsKey(key)) return
+    if (thumbnailJobs.containsKey(key) || failedThumbnails.contains(key)) return
+    thumbnailJobs[key] = viewModelScope.launch(Dispatchers.IO) {
+      try {
+        val bitmap = thumbnailStore.thumbnail(entry)
+        if (bitmap != null) {
+          publishThumbnail(key, bitmap)
+        } else {
+          failedThumbnails += key
+        }
+      } catch (cancelled: CancellationException) {
+        throw cancelled
+      } catch (error: Exception) {
+        failedThumbnails += key
+      } finally {
+        thumbnailJobs.remove(key)
+      }
+    }
+  }
+
+  /** Inserts [bitmap] and evicts the oldest previews past the memory cap. */
+  private fun publishThumbnail(key: String, bitmap: Bitmap) {
+    val next = LinkedHashMap(_uiState.value.thumbnails)
+    next.remove(key)
+    next[key] = bitmap
+    while (next.size > MAX_THUMBNAILS) {
+      next.remove(next.keys.first())
+    }
+    _uiState.update { it.copy(thumbnails = next) }
+  }
+
+  /** Drops previews and pending requests when the folder changes. */
+  private fun clearThumbnails() {
+    cancelThumbnailWork()
+    failedThumbnails.clear()
+    _uiState.update { it.copy(thumbnails = emptyMap()) }
+  }
+
+  /**
+   * Cancels pending renders without dropping loaded previews. The library calls
+   * this when it leaves the screen so thumbnail rendering cannot overlap with
+   * the reader's MuPDF work; visible tiles request again on return.
+   */
+  fun cancelThumbnailWork() {
+    thumbnailJobs.values.forEach { it.cancel() }
+    thumbnailJobs.clear()
   }
 
   fun setRoot(uri: Uri) {
@@ -327,6 +416,7 @@ class LibraryViewModel(private val app: Application) : ViewModel() {
           )
         }
       }
+      result.onSuccess { clearThumbnails() }
       _uiState.update { state ->
         result.fold(
           onSuccess = { snapshot ->
@@ -546,7 +636,20 @@ class LibraryViewModel(private val app: Application) : ViewModel() {
     val savedPages: Map<String, Int>,
   )
 
+  override fun onCleared() {
+    thumbnailJobs.values.forEach { it.cancel() }
+    runBlocking(Dispatchers.IO) { thumbnailStore.close() }
+    super.onCleared()
+  }
+
   private companion object {
     const val KEY_ROOT = "root_uri"
+    const val KEY_VIEW_MODE = "view_mode"
+    /**
+     * Memory cap for rendered previews, in entries. At the 480x680 render
+     * size this holds roughly 16 MB, enough for every tile of a phone screen
+     * plus a little scroll history.
+     */
+    const val MAX_THUMBNAILS = 12
   }
 }

@@ -1,10 +1,13 @@
 package com.manhas.reader.ui.library
 
 import android.app.Application
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,14 +15,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -46,9 +55,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -63,6 +75,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.manhas.reader.data.DocumentFormats
 import com.manhas.reader.data.LibraryEntry
 import com.manhas.reader.data.ReadingState
+import com.manhas.reader.data.ThumbnailPlan
 import com.manhas.reader.util.ProgressKey
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -91,6 +104,12 @@ fun LibraryScreen(
     }
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  // Thumbnail renders share MuPDF with the reader; stop them when the library
+  // leaves the screen. Visible tiles request again when it returns.
+  DisposableEffect(Unit) {
+    onDispose { viewModel.cancelThumbnailWork() }
   }
 
   // Focus and raise the keyboard as soon as the search bar appears; drop both
@@ -150,6 +169,21 @@ fun LibraryScreen(
               }
             }
           } else {
+            if (state.entries.any { !it.isDirectory }) {
+              TextButton(
+                onClick = {
+                  viewModel.setViewMode(
+                    if (state.viewMode == LibraryViewMode.GRID) {
+                      LibraryViewMode.LIST
+                    } else {
+                      LibraryViewMode.GRID
+                    },
+                  )
+                },
+              ) {
+                Text(if (state.viewMode == LibraryViewMode.GRID) "List" else "Grid")
+              }
+            }
             if (state.rootUri != null && !state.loading && state.error == null) {
               TextButton(onClick = viewModel::openSearch) {
                 Text("Search")
@@ -217,19 +251,10 @@ fun LibraryScreen(
               }
             }
           }
-          val saved = viewModel.getScroll(folderId)
-          val listState = remember(folderId) {
-            LazyListState(saved.index, saved.offset)
-          }
-          DisposableEffect(folderId) {
-            onDispose {
-              viewModel.saveScroll(
-                folderId,
-                listState.firstVisibleItemIndex,
-                listState.firstVisibleItemScrollOffset,
-              )
-            }
-          }
+          // Each view mode keeps its own scroll memory: an index means a
+          // different thing in a list than in a grid.
+          val scrollKey = "${state.viewMode.name}:$folderId"
+          val saved = viewModel.getScroll(scrollKey)
           Column(modifier = Modifier.fillMaxSize()) {
             if (lastReadEntry != null) {
               ContinueCard(
@@ -239,39 +264,112 @@ fun LibraryScreen(
                 },
               )
             }
-            LazyColumn(
-              state = listState,
-              modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-              contentPadding = PaddingValues(vertical = 8.dp),
-            ) {
-              items(state.entries, key = { it.documentId }) { entry ->
-                val documentHash = remember(entry.uri) {
-                  ProgressKey.of(entry.uri.toString())
+            when (state.viewMode) {
+              LibraryViewMode.LIST -> {
+                val listState = remember(scrollKey) {
+                  LazyListState(saved.index, saved.offset)
                 }
-                val isLastRead = !entry.isDirectory &&
-                  state.lastReadDocumentHash != null &&
-                  documentHash == state.lastReadDocumentHash
-                LibraryRow(
-                  entry = entry,
-                  reading = state.readingStates[documentHash],
-                  savedPage = state.savedPages[documentHash],
-                  isLastRead = isLastRead,
-                  folderPath = null,
-                  onClick = {
-                    if (entry.isDirectory) {
-                      viewModel.openFolder(entry)
-                    } else {
-                      onOpenDocument(entry, state.rootUri.toString(), folderId)
+                DisposableEffect(scrollKey) {
+                  onDispose {
+                    viewModel.saveScroll(
+                      scrollKey,
+                      listState.firstVisibleItemIndex,
+                      listState.firstVisibleItemScrollOffset,
+                    )
+                  }
+                }
+                LazyColumn(
+                  state = listState,
+                  modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                  contentPadding = PaddingValues(vertical = 8.dp),
+                ) {
+                  items(state.entries, key = { it.documentId }) { entry ->
+                    val documentHash = remember(entry.uri) {
+                      ProgressKey.of(entry.uri.toString())
                     }
-                  },
-                  onLongClick = if (entry.isDirectory) {
-                    null
-                  } else {
-                    { chapterActionsFor = entry }
-                  },
-                )
+                    val isLastRead = !entry.isDirectory &&
+                      state.lastReadDocumentHash != null &&
+                      documentHash == state.lastReadDocumentHash
+                    LibraryRow(
+                      entry = entry,
+                      reading = state.readingStates[documentHash],
+                      savedPage = state.savedPages[documentHash],
+                      isLastRead = isLastRead,
+                      folderPath = null,
+                      onClick = {
+                        if (entry.isDirectory) {
+                          viewModel.openFolder(entry)
+                        } else {
+                          onOpenDocument(entry, state.rootUri.toString(), folderId)
+                        }
+                      },
+                      onLongClick = if (entry.isDirectory) {
+                        null
+                      } else {
+                        { chapterActionsFor = entry }
+                      },
+                    )
+                  }
+                }
+              }
+
+              LibraryViewMode.GRID -> {
+                val gridState = remember(scrollKey) {
+                  LazyGridState(saved.index, saved.offset)
+                }
+                DisposableEffect(scrollKey) {
+                  onDispose {
+                    viewModel.saveScroll(
+                      scrollKey,
+                      gridState.firstVisibleItemIndex,
+                      gridState.firstVisibleItemScrollOffset,
+                    )
+                  }
+                }
+                LazyVerticalGrid(
+                  columns = GridCells.Adaptive(minSize = 150.dp),
+                  state = gridState,
+                  modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                  contentPadding = PaddingValues(8.dp),
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                  verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  items(state.entries, key = { it.documentId }) { entry ->
+                    val documentHash = remember(entry.uri) {
+                      ProgressKey.of(entry.uri.toString())
+                    }
+                    // Only visible tiles ask for a preview; the loader and its
+                    // cache serialize the actual renders.
+                    if (!entry.isDirectory) {
+                      LaunchedEffect(documentHash) { viewModel.requestThumbnail(entry) }
+                    }
+                    ChapterTile(
+                      entry = entry,
+                      reading = state.readingStates[documentHash],
+                      savedPage = state.savedPages[documentHash],
+                      isLastRead = !entry.isDirectory &&
+                        state.lastReadDocumentHash != null &&
+                        documentHash == state.lastReadDocumentHash,
+                      thumbnail = state.thumbnails[documentHash],
+                      onClick = {
+                        if (entry.isDirectory) {
+                          viewModel.openFolder(entry)
+                        } else {
+                          onOpenDocument(entry, state.rootUri.toString(), folderId)
+                        }
+                      },
+                      onLongClick = if (entry.isDirectory) {
+                        null
+                      } else {
+                        { chapterActionsFor = entry }
+                      },
+                    )
+                  }
+                }
               }
             }
           }
@@ -518,6 +616,104 @@ private fun LibraryRow(
       null
     },
   )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChapterTile(
+  entry: LibraryEntry,
+  reading: ReadingState?,
+  savedPage: Int?,
+  isLastRead: Boolean,
+  thumbnail: Bitmap?,
+  onClick: () -> Unit,
+  onLongClick: (() -> Unit)?,
+) {
+  val fraction = reading?.fraction(savedPage)
+  val finished = reading?.finished == true
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+      .padding(8.dp),
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .aspectRatio(ThumbnailPlan.WIDTH_PX.toFloat() / ThumbnailPlan.HEIGHT_PX)
+        .clip(RoundedCornerShape(8.dp))
+        .background(MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+      if (thumbnail != null && !entry.isDirectory) {
+        Image(
+          bitmap = thumbnail.asImageBitmap(),
+          contentDescription = entry.name,
+          modifier = Modifier.matchParentSize(),
+          // The band already fills the box for tall pages; Fit keeps a wide
+          // spread or a short page fully visible instead of cropping it.
+          contentScale = ContentScale.Fit,
+        )
+      } else {
+        // Placeholder until the first-page preview is rendered.
+        Text(
+          text = DocumentFormats.libraryLabel(entry.name, entry.isDirectory),
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.align(Alignment.Center),
+        )
+      }
+      if (finished) {
+        Surface(
+          shape = CircleShape,
+          color = MaterialTheme.colorScheme.primary,
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(4.dp),
+        ) {
+          Text(
+            text = "✓",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+          )
+        }
+      }
+      if (isLastRead) {
+        Surface(
+          shape = RoundedCornerShape(50),
+          color = MaterialTheme.colorScheme.primaryContainer,
+          contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+          modifier = Modifier
+            .align(Alignment.BottomStart)
+            .padding(4.dp),
+        ) {
+          Text(
+            text = "Last read",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+          )
+        }
+      }
+    }
+    Spacer(modifier = Modifier.height(4.dp))
+    Text(
+      text = entry.name,
+      style = MaterialTheme.typography.bodySmall,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
+    if (fraction != null) {
+      LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(top = 2.dp)
+          .height(2.dp),
+        gapSize = 0.dp,
+        drawStopIndicator = {},
+      )
+    }
+  }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

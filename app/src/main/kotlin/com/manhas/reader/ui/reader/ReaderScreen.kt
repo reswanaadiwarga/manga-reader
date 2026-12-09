@@ -330,6 +330,7 @@ fun ReaderScreen(
             documentToken = state.documentToken,
             render = viewModel::renderPage,
             renderBand = viewModel::renderBand,
+            prefetchBand = viewModel::prefetchBand,
           )
         }
         val previousTitle = state.previousTitle
@@ -619,6 +620,7 @@ private fun ReaderPage(
   documentToken: Int,
   render: suspend (Int, Int, Int) -> Bitmap?,
   renderBand: suspend (Int, Int, Int, Float, Float) -> Bitmap?,
+  prefetchBand: (Int, Int, Int, Float, Float) -> Unit,
 ) {
   val density = LocalDensity.current
   var bitmap by remember(index, documentToken, rotation) { mutableStateOf<Bitmap?>(null) }
@@ -683,6 +685,30 @@ private fun ReaderPage(
     )
     if (next != null && isActive) {
       tile = TileFrame(next, band.topPx, band.heightPx)
+      // Warm the one-screen-down band so the next scroll lands on a cached
+      // tile. Only this page is considered; the page-bottom check keeps
+      // normal-aspect pages and the end of tall pages from prefetching.
+      val visibleTop = visibleTopPx.roundToInt()
+      val visibleHeight = visibleHeightPx.roundToInt()
+      if (visibleTop + visibleHeight < pageHeightPx) {
+        val nextBand = nextViewportTileBand(
+          visibleTopPx = visibleTop,
+          visibleHeightPx = visibleHeight,
+          pageHeightPx = pageHeightPx,
+          pageWidthPx = pageWidthPx,
+          renderWidthPx = tileWidth,
+          budget = budget,
+        )
+        if (nextBand != null) {
+          prefetchBand(
+            index,
+            tileWidth,
+            rotation,
+            nextBand.topPx.toFloat() / pageHeightPx,
+            nextBand.heightPx.toFloat() / pageHeightPx,
+          )
+        }
+      }
     }
   }
 

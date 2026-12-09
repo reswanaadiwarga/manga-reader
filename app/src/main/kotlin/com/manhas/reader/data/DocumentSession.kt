@@ -21,6 +21,18 @@ interface DocumentSession {
   suspend fun open(uri: Uri, size: Long, mimeType: String?): List<Float>
 
   /**
+   * Opens [uri] only far enough to preview its first page and returns that
+   * page's native height / width ratio, or null when the document has no
+   * pages. Backends that can do so skip the full page-geometry pass of
+   * [open]; the default implementation simply reuses [open].
+   *
+   * After this call [render] and [renderBand] address page 0. Throws when the
+   * document cannot be opened.
+   */
+  suspend fun openForPreview(uri: Uri, size: Long, mimeType: String?): Float? =
+    open(uri, size, mimeType).firstOrNull()
+
+  /**
    * Renders [pageIndex] fit to [widthPx] after a clockwise [rotation] of 0,
    * 90, 180 or 270 degrees. Returns null when the page cannot be decoded; the
    * reader shows its placeholder in that case.

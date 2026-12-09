@@ -38,10 +38,7 @@ object ArchiveEntries {
     entries: Iterable<ArchiveEntryName>,
     sizeOf: (String) -> ArchiveImageSize?,
   ): List<ArchivePage> =
-    entries.asSequence()
-      .filterNot { it.isDirectory }
-      .map { it.name }
-      .filter { name -> !isIgnored(name) && isSupportedImage(name) }
+    candidates(entries)
       .mapNotNull { name ->
         val size = sizeOf(name) ?: return@mapNotNull null
         if (size.width <= 0 || size.height <= 0) {
@@ -50,8 +47,29 @@ object ArchiveEntries {
           ArchivePage(name, size.width, size.height)
         }
       }
-      .sortedWith(compareBy(NaturalOrder) { it.name })
       .toList()
+
+  /**
+   * Returns the first decodable page in reading order, or null when the
+   * archive has none. Only the entries up to that page are probed, so a
+   * thumbnail does not pay for measuring every image in the archive.
+   */
+  fun firstPage(
+    entries: Iterable<ArchiveEntryName>,
+    sizeOf: (String) -> ArchiveImageSize?,
+  ): ArchivePage? =
+    candidates(entries).firstNotNullOfOrNull { name ->
+      val size = sizeOf(name) ?: return@firstNotNullOfOrNull null
+      if (size.width <= 0 || size.height <= 0) null else ArchivePage(name, size.width, size.height)
+    }
+
+  /** Supported, visible, non-directory entry names in natural reading order. */
+  private fun candidates(entries: Iterable<ArchiveEntryName>): Sequence<String> =
+    entries.asSequence()
+      .filterNot { it.isDirectory }
+      .map { it.name }
+      .filter { name -> !isIgnored(name) && isSupportedImage(name) }
+      .sortedWith(compareBy(NaturalOrder) { it })
 
   private fun extension(name: String): String =
     name.replace('\\', '/')

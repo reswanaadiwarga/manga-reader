@@ -54,6 +54,22 @@ class ArchiveSession(
       }
     }
 
+  /**
+   * Copies the archive and probes entries only until the first decodable
+   * image, instead of measuring every image. [pages] ends up holding just
+   * that page, so [render] and [renderBand] work for page 0.
+   */
+  override suspend fun openForPreview(
+    uri: Uri,
+    size: Long,
+    mimeType: String?,
+  ): Float? = mutex.withLock {
+    withContext(Dispatchers.IO) {
+      closeLocked()
+      previewLocked(uri)
+    }
+  }
+
   override suspend fun render(pageIndex: Int, widthPx: Int, rotation: Int): Bitmap? =
     mutex.withLock {
       val zip = zipFile ?: return@withLock null
@@ -86,30 +102,56 @@ class ArchiveSession(
   }
 
   private fun openLocked(uri: Uri): List<Float> {
+    val (zip, target) = copyAndOpen(uri)
+    try {
+      val selected = ArchiveEntries.buildPages(entriesOf(zip)) { name ->
+        val entry = zip.getEntry(name) ?: return@buildPages null
+        readImageSize(zip, entry)
+      }
+      if (selected.isEmpty()) {
+        throw IllegalArgumentException(EMPTY_ARCHIVE_MESSAGE)
+      }
+      zipFile = zip
+      tempFile = target
+      pages = selected
+      return selected.map { it.nativeRatio }
+    } catch (throwable: Throwable) {
+      runCatching { zip.close() }
+      ArchiveCache.delete(target)
+      throw throwable
+    }
+  }
+
+  private fun previewLocked(uri: Uri): Float? {
+    val (zip, target) = copyAndOpen(uri)
+    try {
+      val first = ArchiveEntries.firstPage(entriesOf(zip)) { name ->
+        val entry = zip.getEntry(name) ?: return@firstPage null
+        readImageSize(zip, entry)
+      } ?: throw IllegalArgumentException(EMPTY_ARCHIVE_MESSAGE)
+      zipFile = zip
+      tempFile = target
+      pages = listOf(first)
+      return first.nativeRatio
+    } catch (throwable: Throwable) {
+      runCatching { zip.close() }
+      ArchiveCache.delete(target)
+      throw throwable
+    }
+  }
+
+  private fun entriesOf(zip: ZipFile): List<ArchiveEntryName> =
+    zip.entries().asSequence()
+      .map { ArchiveEntryName(it.name, it.isDirectory) }
+      .toList()
+
+  /** Copies [uri] into its cache file and opens it; cleans up on failure. */
+  private fun copyAndOpen(uri: Uri): Pair<ZipFile, File> {
     val target = ArchiveCache.targetFor(cacheDir, uri.toString())
     try {
       ArchiveCache.prepare(target)
       copyToFile(uri, target)
-      val zip = ZipFile(target)
-      try {
-        val entries = zip.entries().asSequence()
-          .map { ArchiveEntryName(it.name, it.isDirectory) }
-          .toList()
-        val selected = ArchiveEntries.buildPages(entries) { name ->
-          val entry = zip.getEntry(name) ?: return@buildPages null
-          readImageSize(zip, entry)
-        }
-        if (selected.isEmpty()) {
-          throw IllegalArgumentException(EMPTY_ARCHIVE_MESSAGE)
-        }
-        zipFile = zip
-        tempFile = target
-        pages = selected
-        return selected.map { it.nativeRatio }
-      } catch (throwable: Throwable) {
-        runCatching { zip.close() }
-        throw throwable
-      }
+      return ZipFile(target) to target
     } catch (throwable: Throwable) {
       ArchiveCache.delete(target)
       throw throwable
